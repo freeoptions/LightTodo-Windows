@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue';
-import { useSettings } from '../composables/useSettings';
+import { autoCopyOnSelect, useSettings } from '../composables/useSettings';
 import ShortcutEditor from './ShortcutEditor.vue';
 
 const emit = defineEmits<{
@@ -15,10 +15,14 @@ const {
   updateShortcut,
   updatePriorityColor,
   updateAutoLaunch,
+  savingAutoCopyOnSelect,
+  updateAutoCopyOnSelect,
 } = useSettings();
 
 const savingShortcut = ref<string | null>(null);
 const savingAutoLaunch = ref(false);
+const startupError = ref('');
+const autoCopyError = ref('');
 
 onMounted(() => {
   loadSettings();
@@ -48,16 +52,37 @@ const handlePriorityColorChange = async (priority: 1 | 2 | 3, color: string) => 
   }
 };
 
-const handleAutoLaunchChange = async (event: Event) => {
-  const enabled = (event.target as HTMLInputElement).checked;
+const saveStartup = async (enabled: boolean, delay: number, silent: boolean) => {
   savingAutoLaunch.value = true;
+  startupError.value = '';
   try {
-    await updateAutoLaunch(enabled);
+    await updateAutoLaunch(enabled, delay, silent);
   } catch (e) {
     await loadSettings();
-    alert('开机自启设置保存失败：' + (e as Error).message);
+    startupError.value = '开机自启设置保存失败：' + (e as Error).message;
   } finally {
     savingAutoLaunch.value = false;
+  }
+};
+
+const handleStartupDelay = (event: Event) => {
+  const input = event.target as HTMLInputElement;
+  const current = settings.value;
+  if (!current) return;
+  if (!Number.isInteger(input.valueAsNumber) || input.valueAsNumber < 0 || input.valueAsNumber > 86400) {
+    input.value = String(current.startupDelay);
+    startupError.value = '启动延迟请输入 0 至 86400 秒。';
+    return;
+  }
+  void saveStartup(current.autoLaunch, input.valueAsNumber, current.silentStart);
+};
+
+const handleAutoCopyChange = async (event: Event) => {
+  autoCopyError.value = '';
+  try {
+    await updateAutoCopyOnSelect((event.target as HTMLInputElement).checked);
+  } catch {
+    autoCopyError.value = '自动复制设置保存失败，请重试。';
   }
 };
 
@@ -116,13 +141,49 @@ const formatShortcut = (shortcut: string): string => {
                 type="checkbox"
                 :checked="settings.autoLaunch"
                 :disabled="savingAutoLaunch"
-                @change="handleAutoLaunchChange"
+                @change="saveStartup(($event.target as HTMLInputElement).checked, settings.startupDelay, settings.silentStart)"
               />
               <span class="switch-slider"></span>
             </label>
             <span v-if="savingAutoLaunch" class="saving-hint">保存中...</span>
           </div>
         </div>
+        <div class="setting-item setting-item-inline">
+          <div class="toggle-content">
+            <label class="setting-label" for="startup-delay">启动延迟（秒）</label>
+            <p class="setting-hint">设为 0 秒立即启动。</p>
+          </div>
+          <input id="startup-delay" class="startup-delay" type="number" min="0" max="86400" step="1"
+                 :value="settings.startupDelay" :disabled="savingAutoLaunch" @change="handleStartupDelay" />
+        </div>
+        <div class="setting-item setting-item-inline">
+          <div class="toggle-content">
+            <label class="setting-label" for="silent-start">开机静默启动</label>
+            <p class="setting-hint">自启后只显示托盘图标。</p>
+          </div>
+          <label class="switch">
+            <input id="silent-start" type="checkbox" :checked="settings.silentStart" :disabled="savingAutoLaunch"
+                   @change="saveStartup(settings.autoLaunch, settings.startupDelay, ($event.target as HTMLInputElement).checked)" />
+            <span class="switch-slider"></span>
+          </label>
+        </div>
+        <p v-if="startupError" class="setting-hint setting-save-error" role="alert">{{ startupError }}</p>
+      </section>
+
+      <section class="settings-section">
+        <h3 class="section-title">文本操作</h3>
+        <div class="setting-item setting-item-inline">
+          <div class="toggle-content">
+            <label class="setting-label" for="auto-copy-on-select">选中文本自动复制</label>
+            <p id="auto-copy-hint" class="setting-hint">用鼠标或键盘选中文本后，自动复制到剪贴板。</p>
+          </div>
+          <label class="switch">
+            <input id="auto-copy-on-select" type="checkbox" aria-describedby="auto-copy-hint"
+                   :checked="autoCopyOnSelect === true" :disabled="savingAutoCopyOnSelect" @change="handleAutoCopyChange" />
+            <span class="switch-slider"></span>
+          </label>
+        </div>
+        <p v-if="autoCopyError" class="setting-hint setting-save-error" role="alert">{{ autoCopyError }}</p>
       </section>
 
       <section class="settings-section">
@@ -398,4 +459,6 @@ code {
     align-items: flex-start;
   }
 }
+.startup-delay { width: 80px; padding: 4px 6px; font: inherit; }
+.setting-save-error { color: #a52d3f; }
 </style>

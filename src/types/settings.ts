@@ -15,6 +15,9 @@ export interface Settings {
   memo: string;
   memoHeight: number;
   autoLaunch: boolean;
+  startupDelay: number;
+  silentStart: boolean;
+  autoCopyOnSelect: boolean;
   priorityColors?: {
     1?: string;
     2?: string;

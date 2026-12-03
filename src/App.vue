@@ -9,10 +9,10 @@ import WeekdayPicker from './components/WeekdayPicker.vue';
 import MemoEditor from './components/MemoEditor.vue';
 import { useTodos } from './composables/useTodos';
 import { useLocalDay } from './composables/useLocalDay';
+import { getSettings } from './composables/useSettings';
 import { type CycleCompletionMode, type RepeatMode, type TodoItem as TodoItemType } from './types/todo';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import type { Settings as SettingsType } from './types/settings';
 // @ts-ignore - CommonJS module
 import { Solar } from 'lunar-javascript';
 
@@ -351,7 +351,7 @@ onMounted(async () => {
 
   // Load memo (shortcuts are now registered in Rust backend)
   try {
-    const settings = await invoke<SettingsType>('get_settings');
+    const settings = await getSettings();
     console.log('Frontend received settings:', settings);
     memo.value = settings.memo || '';
     memoHeight.value = settings.memoHeight || 80;

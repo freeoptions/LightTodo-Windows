@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 pub fn is_effectively_done_for_date(todo: &TodoItem, date_to_check: &str) -> bool {
@@ -124,6 +125,12 @@ pub struct Settings {
     pub memo_height: u32,
     #[serde(rename = "autoLaunch", alias = "auto_launch", default = "default_auto_launch")]
     pub auto_launch: bool,
+    #[serde(rename = "startupDelay", default)]
+    pub startup_delay: u32,
+    #[serde(rename = "silentStart", default)]
+    pub silent_start: bool,
+    #[serde(default = "default_auto_copy_on_select", rename = "autoCopyOnSelect")]
+    pub auto_copy_on_select: bool,
     #[serde(rename = "priorityColors", alias = "priority_colors", default)]
     pub priority_colors: Option<HashMap<u8, String>>,
 }
@@ -136,6 +143,10 @@ fn default_auto_launch() -> bool {
     true
 }
 
+fn default_auto_copy_on_select() -> bool {
+    true
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -144,6 +155,9 @@ impl Default for Settings {
             memo: String::new(),
             memo_height: 200,
             auto_launch: true,
+            startup_delay: 0,
+            silent_start: false,
+            auto_copy_on_select: default_auto_copy_on_select(),
             priority_colors: None,
         }
     }
@@ -153,6 +167,7 @@ impl Default for Settings {
 #[derive(Clone)]
 pub struct SettingsStore {
     file_path: PathBuf,
+    lock: Arc<Mutex<()>>,
 }
 
 impl SettingsStore {
@@ -163,7 +178,23 @@ impl SettingsStore {
         if let Some(parent) = file_path.parent() {
             fs::create_dir_all(parent).ok();
         }
-        Self { file_path }
+        Self { file_path, lock: Arc::new(Mutex::new(())) }
+    }
+
+    // A settings change must read and write under the same lock. Reads can also
+    // write when initializing a missing file or recovering malformed JSON.
+    pub fn with_lock<T>(&self, operation: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let _lock = self.lock.lock().map_err(|e| e.to_string())?;
+        operation()
+    }
+
+    pub fn update(&self, change: impl FnOnce(&mut Settings)) -> Result<Settings, String> {
+        self.with_lock(|| {
+            let mut settings = self.load()?;
+            change(&mut settings);
+            self.save(&settings)?;
+            Ok(settings)
+        })
     }
 
     fn apply_json_settings(settings: &mut Settings, value: &serde_json::Value) {
@@ -210,6 +241,16 @@ impl SettingsStore {
             .and_then(|v| v.as_bool())
         {
             settings.auto_launch = auto_launch;
+        }
+
+        if let Some(delay) = value.get("startupDelay").and_then(|v| v.as_u64()) {
+            settings.startup_delay = delay.min(crate::startup::MAX_DELAY.into()) as u32;
+        }
+        if let Some(silent) = value.get("silentStart").and_then(|v| v.as_bool()) {
+            settings.silent_start = silent;
+        }
+        if let Some(enabled) = value.get("autoCopyOnSelect").and_then(|v| v.as_bool()) {
+            settings.auto_copy_on_select = enabled;
         }
 
         if let Some(priority_colors) = value
@@ -1615,6 +1656,34 @@ impl LongTermTodoStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_settings_enable_selection_auto_copy_by_default() {
+        let legacy = r#"{
+            "shortcuts": {"show_hide_window": "Ctrl+Alt+T"},
+            "window_state": {"x": 100, "y": 100, "width": 600, "height": 700},
+            "memo": "既有备忘",
+            "memo_height": 150,
+            "auto_launch": false
+        }"#;
+        let settings: Settings = serde_json::from_str(legacy).unwrap();
+        assert!(settings.auto_copy_on_select);
+        assert_eq!(settings.memo, "既有备忘");
+        assert_eq!(settings.memo_height, 150);
+        assert!(!settings.auto_launch);
+    }
+
+    #[test]
+    fn disabled_selection_auto_copy_survives_serialization_and_salvage() {
+        let settings = Settings { auto_copy_on_select: false, ..Settings::default() };
+        let json = serde_json::to_value(&settings).unwrap();
+        assert_eq!(json["autoCopyOnSelect"], serde_json::Value::Bool(false));
+        assert!(!serde_json::from_value::<Settings>(json.clone()).unwrap().auto_copy_on_select);
+
+        let mut salvaged = Settings::default();
+        SettingsStore::apply_json_settings(&mut salvaged, &json);
+        assert!(!salvaged.auto_copy_on_select);
+    }
 
     fn todo_store_for_test(name: &str) -> TodoStore {
         let dir = std::env::temp_dir().join(format!("lighttodo_cycle_test_{}_{}", name, Uuid::new_v4()));

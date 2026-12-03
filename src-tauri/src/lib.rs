@@ -1,4 +1,5 @@
 mod models;
+mod startup;
 
 use models::{TodoItem, TodoStore, Settings, SettingsStore, WindowState, LongTermTodo, LongTermTodoStore, DeadlineReminder, DeadlineReminderStore};
 use std::path::PathBuf;
@@ -17,6 +18,7 @@ static EDGE_DOCK_OLD_WND_PROC: AtomicIsize = AtomicIsize::new(0);
 static EDGE_DOCK_WND_PROC_INSTALLED: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "windows")]
 static EDGE_DOCK_SHOW_REQUESTED: AtomicBool = AtomicBool::new(false);
+static STARTED_IN_TRAY: AtomicBool = AtomicBool::new(false);
 
 // Windows-specific code for forcing window to foreground
 #[cfg(target_os = "windows")]
@@ -115,79 +117,9 @@ mod windows_focus {
 #[cfg(target_os = "windows")]
 use windows_focus::force_set_foreground;
 
-#[cfg(target_os = "windows")]
-fn get_auto_launch_registry_value() -> Result<Option<String>, String> {
-    use winreg::RegKey;
-    use winreg::enums::HKEY_CURRENT_USER;
-
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let run_key = hkcu
-        .open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Run")
-        .map_err(|e| format!("Failed to open Run registry key: {}", e))?;
-
-    match run_key.get_value::<String, _>("LightTodo") {
-        Ok(value) => Ok(Some(value)),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(format!("Failed to read auto launch registry value: {}", err)),
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn set_auto_launch_enabled(enabled: bool) -> Result<(), String> {
-    use winreg::RegKey;
-    use winreg::enums::HKEY_CURRENT_USER;
-
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let (run_key, _) = hkcu
-        .create_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Run")
-        .map_err(|e| format!("Failed to open Run registry key: {}", e))?;
-
-    if enabled {
-        let exe_path = std::env::current_exe()
-            .map_err(|e| format!("Failed to resolve current executable: {}", e))?;
-        let command = format!("\"{}\"", exe_path.to_string_lossy());
-        run_key
-            .set_value("LightTodo", &command)
-            .map_err(|e| format!("Failed to enable auto launch: {}", e))?;
-    } else {
-        match run_key.delete_value("LightTodo") {
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(format!("Failed to disable auto launch: {}", err)),
-        }
-    }
-
-    Ok(())
-}
-
-#[cfg(not(target_os = "windows"))]
-fn set_auto_launch_enabled(_enabled: bool) -> Result<(), String> {
-    Ok(())
-}
-
-#[cfg(target_os = "windows")]
-fn sync_auto_launch_with_settings(settings: &Settings, store: &SettingsStore) -> Result<(), String> {
-    let current_registry_enabled = get_auto_launch_registry_value()?.is_some();
-    if current_registry_enabled != settings.auto_launch {
-        set_auto_launch_enabled(settings.auto_launch)?;
-    }
-
-    let mut latest = settings.clone();
-    if latest.auto_launch != current_registry_enabled && latest.auto_launch != settings.auto_launch {
-        latest.auto_launch = settings.auto_launch;
-        store.save(&latest)?;
-    }
-
-    Ok(())
-}
-
-#[cfg(not(target_os = "windows"))]
-fn sync_auto_launch_with_settings(_settings: &Settings, _store: &SettingsStore) -> Result<(), String> {
-    Ok(())
-}
-
 fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
+        STARTED_IN_TRAY.store(false, AtomicOrdering::Relaxed);
         #[cfg(target_os = "windows")]
         if EDGE_DOCK_HIDDEN.load(AtomicOrdering::Relaxed) {
             // The visible edge handle is still the same window. Ask the
@@ -1002,7 +934,7 @@ async fn toggle_disable(handle: AppHandle, id: String, target_date: Option<Strin
 /// Get current settings
 #[tauri::command]
 fn get_settings(store: State<SettingsStore>) -> Result<Settings, String> {
-    store.load()
+    store.with_lock(|| store.load())
 }
 
 /// Update a shortcut
@@ -1015,22 +947,15 @@ async fn update_shortcut(
     shortcut: String,
     _app: AppHandle,
 ) -> Result<Settings, String> {
-    let mut settings = store.load()?;
-    let shortcut = shortcut.trim().to_string();
-    let old_shortcut = match action.as_str() {
-        "showHideWindow" => settings.shortcuts.show_hide_window.clone(),
-        _ => return Err("Invalid action".to_string()),
-    };
-
-    match action.as_str() {
-        "showHideWindow" => {
-            settings.shortcuts.show_hide_window = shortcut.clone();
-            eprintln!("Updated show/hide shortcut to: {} (restart required)", shortcut);
-        }
-        _ => unreachable!(),
+    if action != "showHideWindow" {
+        return Err("Invalid action".to_string());
     }
-
-    store.save(&settings)?;
+    let shortcut = shortcut.trim().to_string();
+    let mut old_shortcut = String::new();
+    let settings = store.update(|settings| {
+        old_shortcut = std::mem::replace(&mut settings.shortcuts.show_hide_window, shortcut.clone());
+    })?;
+    eprintln!("Updated show/hide shortcut to: {} (restart required)", shortcut);
 
     if shortcut.is_empty() && !old_shortcut.trim().is_empty() {
         if let Err(e) = _app.global_shortcut().unregister(old_shortcut.as_str()) {
@@ -1044,41 +969,91 @@ async fn update_shortcut(
 /// Update memo
 #[tauri::command]
 fn update_memo(store: State<'_, SettingsStore>, content: String) -> Result<Settings, String> {
-    let mut settings = store.load()?;
-    settings.memo = content;
-    store.save(&settings)?;
-    Ok(settings)
+    store.update(|settings| settings.memo = content)
 }
 
 /// Update memo height
 #[tauri::command]
 fn update_memo_height(store: State<'_, SettingsStore>, height: u32) -> Result<Settings, String> {
-    let mut settings = store.load()?;
-    settings.memo_height = height.min(300).max(60); // Limit between 60-300px
-    store.save(&settings)?;
-    Ok(settings)
+    store.update(|settings| settings.memo_height = height.clamp(60, 300))
 }
 
 /// Update priority color
 #[tauri::command]
 fn update_priority_color(store: State<'_, SettingsStore>, priority: u8, color: String) -> Result<Settings, String> {
-    let mut settings = store.load()?;
-    if settings.priority_colors.is_none() {
-        settings.priority_colors = Some(std::collections::HashMap::new());
-    }
-    settings.priority_colors.as_mut().unwrap().insert(priority, color);
-    store.save(&settings)?;
-    Ok(settings)
+    store.update(|settings| {
+        settings.priority_colors.get_or_insert_with(Default::default).insert(priority, color);
+    })
 }
 
 /// Update auto launch
 #[tauri::command]
-fn update_auto_launch(store: State<'_, SettingsStore>, enabled: bool) -> Result<Settings, String> {
-    let mut settings = store.load()?;
-    settings.auto_launch = enabled;
-    set_auto_launch_enabled(enabled)?;
-    store.save(&settings)?;
-    Ok(settings)
+fn update_auto_launch(store: State<'_, SettingsStore>, enabled: bool, delay: u32, silent: bool) -> Result<Settings, String> {
+    if delay > startup::MAX_DELAY {
+        return Err("启动延迟请输入 0 至 86400 秒。".into());
+    }
+    store.with_lock(|| {
+        let mut settings = store.load()?;
+        let previous_registration = startup::registration()?;
+        settings.auto_launch = enabled;
+        settings.startup_delay = delay;
+        settings.silent_start = silent;
+        startup::sync(&settings)?;
+        if let Err(err) = store.save(&settings) {
+            startup::write_registration(previous_registration.as_deref())
+                .map_err(|restore| format!("{err}，恢复自启设置失败：{restore}"))?;
+            return Err(err);
+        }
+        Ok(settings)
+    })
+}
+
+#[tauri::command]
+fn update_auto_copy_on_select(store: State<'_, SettingsStore>, enabled: bool) -> Result<(), String> {
+    store.update(|settings| settings.auto_copy_on_select = enabled).map(|_| ())
+}
+
+// The browser clipboard can be unavailable in WebView2. Write Unicode text
+// directly as a fallback without touching the WebView's focus or selection.
+#[tauri::command]
+async fn write_selection_clipboard(window: tauri::WebviewWindow, text: String) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::{GlobalFree, HANDLE};
+        use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+        use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+
+        const CF_UNICODETEXT: u32 = 13;
+        let hwnd = window.hwnd().map_err(|e| e.to_string())?;
+        let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+
+        unsafe {
+            let memory = GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of_val(utf16.as_slice()))
+                .map_err(|e| e.to_string())?;
+            let buffer = GlobalLock(memory).cast::<u16>();
+            if buffer.is_null() {
+                let _ = GlobalFree(Some(memory));
+                return Err("Could not allocate clipboard text".into());
+            }
+            buffer.copy_from_nonoverlapping(utf16.as_ptr(), utf16.len());
+            let _ = GlobalUnlock(memory);
+
+            let result = OpenClipboard(Some(hwnd)).and_then(|()| {
+                let result = EmptyClipboard().and_then(|()| SetClipboardData(CF_UNICODETEXT, Some(HANDLE(memory.0))));
+                let _ = CloseClipboard();
+                result
+            });
+            if result.is_err() {
+                let _ = GlobalFree(Some(memory));
+            }
+            result.map(|_| ()).map_err(|e| e.to_string())
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (window, text);
+        Err("The native clipboard fallback is only available on Windows".into())
+    }
 }
 
 /// Save window state
@@ -1090,14 +1065,12 @@ fn save_window_state(
     width: Option<u32>,
     height: Option<u32>,
 ) -> Result<(), String> {
-    let mut settings = store.load()?;
-    // Only update values that are provided
-    if let Some(v) = x { settings.window.x = v; }
-    if let Some(v) = y { settings.window.y = v; }
-    if let Some(v) = width { settings.window.width = v; }
-    if let Some(v) = height { settings.window.height = v; }
-    store.save(&settings)?;
-    Ok(())
+    store.update(|settings| {
+        if let Some(v) = x { settings.window.x = v; }
+        if let Some(v) = y { settings.window.y = v; }
+        if let Some(v) = width { settings.window.width = v; }
+        if let Some(v) = height { settings.window.height = v; }
+    }).map(|_| ())
 }
 
 /// Persist the user-selected window geometry using the same size semantics as
@@ -1107,27 +1080,25 @@ fn save_window_geometry(window: &tauri::WebviewWindow, store: &SettingsStore) {
     let size = window.inner_size();
 
     if let (Ok(pos), Ok(sz)) = (position, size) {
-        let mut settings = store.load().unwrap_or_default();
         let scale = window.scale_factor().unwrap_or(1.0);
         let logical_pos: tauri::LogicalPosition<f64> = pos.to_logical(scale);
         let logical_size: tauri::LogicalSize<f64> = sz.to_logical(scale);
 
-        settings.window.x = logical_pos.x.round() as i32;
-        settings.window.y = logical_pos.y.round() as i32;
-        settings.window.width = logical_size.width.round() as u32;
-        settings.window.height = logical_size.height.round() as u32;
-
-        if let Err(error) = store.save(&settings) {
-            eprintln!("Failed to save window geometry: {}", error);
-        } else {
-            eprintln!(
+        match store.update(|settings| {
+            settings.window.x = logical_pos.x.round() as i32;
+            settings.window.y = logical_pos.y.round() as i32;
+            settings.window.width = logical_size.width.round() as u32;
+            settings.window.height = logical_size.height.round() as u32;
+        }) {
+            Ok(settings) => eprintln!(
                 "Window geometry saved: x={}, y={}, w={}, h={} (scale={})",
                 settings.window.x,
                 settings.window.y,
                 settings.window.width,
                 settings.window.height,
                 scale
-            );
+            ),
+            Err(error) => eprintln!("Failed to save window geometry: {}", error),
         }
     }
 }
@@ -1260,6 +1231,15 @@ unsafe extern "system" fn edge_dock_wnd_proc(
         }
     }
 
+    if msg == startup::ACTIVATE_MESSAGE {
+        STARTED_IN_TRAY.store(false, AtomicOrdering::Relaxed);
+        if EDGE_DOCK_HIDDEN.load(AtomicOrdering::Relaxed) {
+            EDGE_DOCK_SHOW_REQUESTED.store(true, AtomicOrdering::Relaxed);
+        }
+        let _ = force_set_foreground(hwnd);
+        return windows::Win32::Foundation::LRESULT(1);
+    }
+
     let old_proc = EDGE_DOCK_OLD_WND_PROC.load(AtomicOrdering::Relaxed);
     if old_proc != 0 {
         let old_proc: WNDPROC = std::mem::transmute(old_proc);
@@ -1387,7 +1367,7 @@ fn hide_window_close_button(window: &tauri::WebviewWindow) {
 }
 
 #[cfg(target_os = "windows")]
-fn dock_window_to_right_edge(window: &tauri::WebviewWindow, settings: &Settings) {
+fn dock_window_to_right_edge(window: &tauri::WebviewWindow, settings: &Settings, show: bool) {
     const HANDLE_WIDTH: i32 = 18;
 
     let monitor = window
@@ -1396,7 +1376,7 @@ fn dock_window_to_right_edge(window: &tauri::WebviewWindow, settings: &Settings)
         .flatten()
         .or_else(|| window.current_monitor().ok().flatten());
     let Some(monitor) = monitor else {
-        let _ = window.show();
+        if show { let _ = window.show(); }
         return;
     };
 
@@ -1422,12 +1402,12 @@ fn dock_window_to_right_edge(window: &tauri::WebviewWindow, settings: &Settings)
     set_edge_dock_window_style(window, true);
     set_edge_window_topmost(window, true);
     let _ = window.set_position(tauri::PhysicalPosition::new(hidden_x, hidden_y));
-    let _ = window.show();
+    if show { let _ = window.show(); }
 }
 
 #[cfg(not(target_os = "windows"))]
-fn dock_window_to_right_edge(window: &tauri::WebviewWindow, _settings: &Settings) {
-    let _ = window.show();
+fn dock_window_to_right_edge(window: &tauri::WebviewWindow, _settings: &Settings, show: bool) {
+    if show { let _ = window.show(); }
 }
 
 #[cfg(target_os = "windows")]
@@ -1450,6 +1430,9 @@ fn start_edge_dock_monitor(app: AppHandle) {
 
         loop {
             std::thread::sleep(std::time::Duration::from_millis(TICK_MS));
+            if STARTED_IN_TRAY.load(AtomicOrdering::Relaxed) {
+                continue;
+            }
 
             let Some(window) = app.get_webview_window("main") else {
                 continue;
@@ -1599,8 +1582,52 @@ fn start_edge_dock_monitor(app: AppHandle) {
 #[cfg(not(target_os = "windows"))]
 fn start_edge_dock_monitor(_app: AppHandle) {}
 
+#[cfg(target_os = "windows")]
+fn configure_memo_search_shortcut(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2AcceleratorKeyPressedEventArgs2, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+    };
+    use webview2_com::AcceleratorKeyPressedEventHandler;
+    use windows::core::Interface;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT,
+    };
+
+    window.with_webview(|webview| {
+        let handler = AcceleratorKeyPressedEventHandler::create(Box::new(|_, args| {
+            let Some(args) = args else { return Ok(()) };
+            unsafe {
+                let mut kind = Default::default();
+                let mut key = 0;
+                args.KeyEventKind(&mut kind)?;
+                args.VirtualKey(&mut key)?;
+                if kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                    && key == u32::from(b'F')
+                    && GetKeyState(i32::from(VK_CONTROL.0)) < 0
+                    && GetKeyState(i32::from(VK_MENU.0)) >= 0
+                    && GetKeyState(i32::from(VK_SHIFT.0)) >= 0
+                {
+                    // Skip the built-in page find while still delivering keydown to Vue.
+                    if let Ok(args) = args.cast::<ICoreWebView2AcceleratorKeyPressedEventArgs2>() {
+                        args.SetIsBrowserAcceleratorKeyEnabled(false)?;
+                    }
+                }
+            }
+            Ok(())
+        }));
+        let mut token = 0;
+        // The controller owns the registration for the lifetime of this window.
+        if let Err(error) = unsafe { webview.controller().add_AcceleratorKeyPressed(&handler, &mut token) } {
+            eprintln!("Could not configure the memo search shortcut: {error}");
+        }
+    })
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let launch = startup::wait_for_login();
+    if matches!(launch, startup::Launch::Cancelled) { return; }
+
     // Enable high DPI awareness for crisp icons on high-DPI displays
     #[cfg(target_os = "windows")]
     windows_focus::enable_dpi_awareness();
@@ -1608,17 +1635,12 @@ pub fn run() {
     let _single_instance = if cfg!(debug_assertions) {
         None
     } else {
-        // Single instance check - try to acquire lock
         let single_instance = single_instance::SingleInstance::new("LightTodo-app-instance").unwrap();
         if !single_instance.is_single() {
-            // Another instance is already running - show dialog and exit
-            std::thread::spawn(|| {
-                use std::process::Command;
-                let _ = Command::new("mshta")
-                    .args(&["vbscript:msgbox(\"LightTodo is already running. Please check the system tray or taskbar.\",16,\"LightTodo\")(window.close)"])
-                    .output();
-            });
-            eprintln!("Another instance is already running. Exiting...");
+            #[cfg(target_os = "windows")]
+            if matches!(launch, startup::Launch::Manual) {
+                startup::activate_existing();
+            }
             return;
         }
         Some(single_instance)
@@ -1634,8 +1656,15 @@ pub fn run() {
                 .skip_initial_state("main")
                 .build(),
         )
-        .setup(|app| {
+        .setup(move |app| {
             eprintln!("=== LightTodo Starting ===");
+
+            #[cfg(target_os = "windows")]
+            if let Some(window) = app.get_webview_window("main") {
+                if let Err(error) = configure_memo_search_shortcut(&window) {
+                    eprintln!("Could not configure the memo search shortcut: {error}");
+                }
+            }
 
             // Use exe directory for storing settings and todos (portable mode)
             // In dev mode, use project root/data to avoid triggering rebuilds
@@ -1687,7 +1716,9 @@ pub fn run() {
                 let _ = settings_store.save(&settings);
             }
 
-            sync_auto_launch_with_settings(&settings, &settings_store)?;
+            if matches!(launch, startup::Launch::Manual) {
+                if let Err(error) = startup::sync(&settings) { eprintln!("无法更新开机自启：{error}"); }
+            }
 
             app.manage(settings_store.clone());
 
@@ -1723,6 +1754,11 @@ pub fn run() {
 
                         if show_hide_matches || show_hide_matches_mac {
                             if let Some(window) = app_handle.get_webview_window("main") {
+                                if STARTED_IN_TRAY.load(AtomicOrdering::Relaxed) {
+                                    show_main_window(&app_handle);
+                                    window_visible_for_handler.store(true, Ordering::Relaxed);
+                                    return;
+                                }
                                 // Check tracked state
                                 let is_visible = window_visible_for_handler.load(Ordering::Relaxed);
 
@@ -1802,16 +1838,19 @@ pub fn run() {
             }
 
             // Try to create tray, but don't fail if it doesn't work
-            if let Err(e) = setup_tray(app) {
-                eprintln!("Failed to setup tray: {}", e);
-                eprintln!("Application will continue without tray icon");
-            }
+            let tray_ready = match setup_tray(app) {
+                Ok(()) => true,
+                Err(e) => { eprintln!("Failed to setup tray: {e}"); false }
+            };
+            let start_in_tray = matches!(launch, startup::Launch::Login { silent: true }) && tray_ready;
+            STARTED_IN_TRAY.store(start_in_tray, AtomicOrdering::Relaxed);
+            window_visible.store(!start_in_tray, Ordering::Relaxed);
 
             // Put the main window directly on the right edge before showing it.
             if let Some(window) = app.get_webview_window("main") {
                 eprintln!("Docking main window to right edge...");
                 install_edge_dock_wnd_proc(&window);
-                dock_window_to_right_edge(&window, &settings);
+                dock_window_to_right_edge(&window, &settings, !start_in_tray);
                 // Tauri applies the final native frame while showing and sizing
                 // the window, so remove the close button only after that work
                 // has completed.
@@ -1875,6 +1914,8 @@ pub fn run() {
             update_memo_height,
             update_priority_color,
             update_auto_launch,
+            update_auto_copy_on_select,
+            write_selection_clipboard,
             get_long_term_todos,
             add_long_term_todo,
             toggle_long_term_todo,

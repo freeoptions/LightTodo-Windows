@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import { decodeMemo, encodeMemo } from '../utils/memoFormat';
 
 const props = defineProps<{ modelValue: string; height: number; saving: boolean }>();
@@ -15,6 +15,10 @@ const formats = [
   { command: 'strikeThrough', label: '删除线', key: '', symbol: 'S' },
 ] as const;
 const editor = ref<HTMLDivElement>();
+const searchInput = ref<HTMLInputElement>();
+const searchQuery = ref('');
+const searchMatches = shallowRef<Range[]>([]);
+const currentMatch = ref(0);
 const activeFormats = ref<string[]>([]);
 let savedRange: Range | null = null;
 let lastValue = props.modelValue;
@@ -29,6 +33,115 @@ function loadValue(value: string) {
   savedRange = null;
   activeFormats.value = [];
   lastValue = value;
+  refreshSearch();
+}
+
+function findMatches(root: HTMLElement, query: string) {
+  const textParts: string[] = [];
+  const textNodes: { node: Text; start: number; end: number }[] = [];
+  let offset = 0;
+
+  function appendText(text: string) {
+    textParts.push(text);
+    offset += text.length;
+  }
+
+  function visit(node: Node) {
+    if (node instanceof Text && node.length) {
+      const start = offset;
+      appendText(node.data);
+      textNodes.push({ node, start, end: offset });
+    } else if (node instanceof HTMLElement) {
+      const block = node.matches('div, p');
+      // Formatting tags share a line. Block boundaries and explicit breaks split lines.
+      if (block || node.tagName === 'BR') appendText('\n');
+      node.childNodes.forEach(visit);
+      if (block) appendText('\n');
+    }
+  }
+
+  root.childNodes.forEach(visit);
+  const escapedQuery = query.replace(/[.*+?^{}$()|[\]\\]/g, '\\$&');
+  const matches: Range[] = [];
+  let startNode = 0;
+  let endNode = 0;
+
+  for (const match of textParts.join('').matchAll(new RegExp(escapedQuery, 'giu'))) {
+    const start = match.index!;
+    const end = start + match[0].length;
+    while (textNodes[startNode].end <= start) startNode++;
+    endNode = Math.max(endNode, startNode);
+    while (textNodes[endNode].end < end) endNode++;
+
+    const first = textNodes[startNode];
+    const last = textNodes[endNode];
+    const range = document.createRange();
+    range.setStart(first.node, start - first.start);
+    range.setEnd(last.node, end - last.start);
+    matches.push(range);
+  }
+
+  return matches;
+}
+
+function showCurrentMatch(scroll: boolean) {
+  const root = editor.value;
+  const range = searchMatches.value[currentMatch.value];
+  if (range && CSS.highlights) {
+    const highlight = new Highlight(range);
+    highlight.priority = 1;
+    CSS.highlights.set('memo-current-match', highlight);
+  } else {
+    CSS.highlights?.delete('memo-current-match');
+  }
+
+  if (!scroll || !root || !range) return;
+  const match = range.getBoundingClientRect();
+  const top = root.getBoundingClientRect().top;
+  if (match.top < top || match.bottom > top + root.clientHeight) {
+    root.scrollTop += (match.top + match.bottom) / 2 - top - root.clientHeight / 2;
+  }
+}
+
+function refreshSearch(scroll = false) {
+  const root = editor.value;
+  const query = searchQuery.value.trim();
+  const matches = root && query ? findMatches(root, query) : [];
+  searchMatches.value = matches;
+  currentMatch.value = scroll ? 0 : Math.min(currentMatch.value, Math.max(0, matches.length - 1));
+
+  if (CSS.highlights) {
+    const highlight = new Highlight();
+    for (const range of matches) highlight.add(range);
+    CSS.highlights.set('memo-search-matches', highlight);
+  }
+  showCurrentMatch(scroll);
+}
+
+function focusSearch(event: KeyboardEvent) {
+  if (event.defaultPrevented || event.isComposing || composing || !event.ctrlKey
+    || event.altKey || event.shiftKey || event.metaKey || event.key.toLowerCase() !== 'f') return;
+  event.preventDefault();
+  event.stopPropagation();
+  searchInput.value?.focus();
+  searchInput.value?.select();
+}
+
+function handleSearchKeydown(event: KeyboardEvent) {
+  if (event.isComposing) return;
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    event.stopPropagation();
+    searchQuery.value = '';
+    restoreSelection();
+  } else if (event.key === 'Enter') {
+    event.preventDefault();
+    const count = searchMatches.value.length;
+    if (!count) return;
+    const direction = event.shiftKey ? -1 : 1;
+    currentMatch.value = (currentMatch.value + direction + count) % count;
+    showCurrentMatch(true);
+  }
 }
 
 function rememberSelection() {
@@ -64,6 +177,7 @@ function publish() {
   lastValue = encodeMemo(editor.value.innerHTML);
   emit('update:modelValue', lastValue);
   rememberSelection();
+  if (searchQuery.value.trim()) refreshSearch();
 }
 
 function applyFormat(command: string) {
@@ -107,6 +221,8 @@ watch(() => props.modelValue, (value) => {
   if (value !== lastValue) loadValue(value);
 });
 
+watch(searchQuery, () => refreshSearch(true));
+
 onMounted(() => {
   loadValue(props.modelValue);
   document.addEventListener('selectionchange', rememberSelection);
@@ -121,12 +237,14 @@ onMounted(() => {
 onBeforeUnmount(() => {
   document.removeEventListener('selectionchange', rememberSelection);
   resizeObserver?.disconnect();
+  CSS.highlights?.delete('memo-search-matches');
+  CSS.highlights?.delete('memo-current-match');
 });
 </script>
 
 <template>
-  <div class="memo-editor">
-    <div class="memo-toolbar" role="group" aria-label="备忘文字样式">
+  <div class="memo-editor" @keydown="focusSearch">
+    <div class="memo-toolbar" role="group" aria-label="备忘录工具栏">
       <button
         v-for="format in formats"
         :key="format.command"
@@ -142,6 +260,21 @@ onBeforeUnmount(() => {
       <span class="toolbar-divider" aria-hidden="true"></span>
       <button type="button" class="format-button clear-format" title="清除所选文字格式" aria-label="清除所选文字格式" @mousedown.prevent @click="applyFormat('removeFormat')">清除格式</button>
       <span v-if="saving" class="memo-saving" role="status">保存中...</span>
+      <div class="memo-search" role="search" aria-label="搜索备忘录">
+        <input
+          ref="searchInput"
+          v-model="searchQuery"
+          type="search"
+          aria-label="搜索备忘录"
+          aria-keyshortcuts="Control+F"
+          placeholder="搜索备忘录"
+          title="Ctrl+F 搜索，Enter 下一处，Shift+Enter 上一处"
+          @keydown="handleSearchKeydown"
+        />
+        <span v-if="searchQuery.trim()" class="memo-search-count" role="status">
+          {{ searchMatches.length ? (currentMatch + 1) + ' / ' + searchMatches.length : '无匹配' }}
+        </span>
+      </div>
     </div>
     <div
       ref="editor"
@@ -219,7 +352,56 @@ onBeforeUnmount(() => {
 .strikeThrough { text-decoration: line-through; }
 .clear-format { font-size: 12px; }
 .toolbar-divider { width: 1px; height: 16px; margin: 0 4px; background: var(--border-color); }
-.memo-saving { margin-left: auto; color: var(--text-secondary); font-size: 12px; }
+.memo-saving { color: var(--text-secondary); font-size: 12px; }
+
+.memo-search {
+  display: flex;
+  align-items: center;
+  flex: 1 1 102px;
+  min-width: 102px;
+  max-width: 156px;
+  height: 28px;
+  margin-left: auto;
+  padding: 0 6px;
+  gap: 4px;
+  box-sizing: border-box;
+  border: 1px solid var(--border-color);
+  border-radius: 5px;
+  background: var(--bg-primary);
+}
+
+.memo-search:focus-within { border-color: var(--primary-color); }
+
+.memo-search input {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12px;
+}
+
+.memo-search input::placeholder,
+.memo-search-count { color: var(--text-secondary); }
+
+.memo-search-count {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.memo-content::highlight(memo-search-matches) {
+  background-color: #fff0a6;
+  color: #332711;
+}
+
+.memo-content::highlight(memo-current-match) {
+  background-color: #ffbf59;
+  color: #332711;
+}
 
 .memo-content {
   box-sizing: border-box;
